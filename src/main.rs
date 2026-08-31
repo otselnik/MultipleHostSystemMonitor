@@ -1,11 +1,22 @@
 mod app;
+mod collector;
 mod i18n;
+mod metrics;
 mod model;
+mod secret;
+mod ssh;
+mod ssh_config;
 
 use app::MultiHostMonitorApp;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    if std::env::var_os("MHPM_ASKPASS_SOCKET").is_some() {
+        if let Err(error) = ssh::run_askpass_helper() {
+            eprintln!("{error}");
+        }
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("MultiHost Monitor")

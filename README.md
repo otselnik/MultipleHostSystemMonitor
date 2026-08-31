@@ -1,37 +1,87 @@
 # MultiHost Monitor
 
-MultiHost Monitor is a compact Linux desktop dashboard for observing CPU, memory,
-network, and disk activity on several hosts at once. This repository currently
-contains the first UI prototype: metrics are generated locally and SSH is not
-connected yet.
+MultiHost Monitor is a compact Ubuntu desktop dashboard for observing CPU, memory,
+network, and disk activity on up to ten Linux hosts, including this computer.
+History is kept only in memory and starts empty on every application launch.
+The first launch contains only the local computer; no example remote hosts are
+created. Legacy placeholder hosts from the original UI prototype are removed by a
+one-time exact-match migration without touching real saved hosts.
 
-## Prototype features
+## Collection model
 
-- adaptive layouts for one to six hosts;
-- automatic pages with at most six hosts and a ten-host limit;
-- a per-metric overview with a common scale;
-- detailed CPU, memory, network, and disk views;
-- global sampling intervals from 1 to 60 seconds;
-- pause, add, remove, and drag-to-reorder host cards;
-- system/light/dark themes;
-- English and Russian translations with system-locale selection;
-- persisted host order and UI preferences.
+Local metrics are read directly. Remote metrics use one long-lived process from the
+system OpenSSH client per host. The remote side runs an unprivileged `/bin/sh` loop
+and reads only:
 
-The add-host dialog deliberately performs only a prototype validation. A real,
-mandatory SSH and `/proc` capability test belongs to the next implementation
-stage.
+- `/proc/stat`;
+- `/proc/meminfo`;
+- `/proc/net/dev`;
+- `/proc/diskstats`.
 
-## Run
+No agent is installed, no `sudo` access is needed, and the collector does not write
+anything on the remote host. Counter deltas and rates are computed locally. The
+automatic network and disk choices prefer the active non-loopback interface and
+active whole-disk device; both can be overridden in the corresponding detail view.
+
+Because the application starts the system `ssh` executable without replacing its
+configuration, normal OpenSSH behavior remains available: user and system config,
+`Include`/`Match`, aliases, `ProxyJump`/`ProxyCommand`, `IdentityFile`, ssh-agent,
+known-hosts policy, and hardware-backed keys supported by the installed OpenSSH.
+
+## Authentication and host validation
+
+Saved hosts are tried automatically in noninteractive mode at startup. If OpenSSH
+needs input, the host becomes **Authentication required** and no dialog is opened.
+Click that status to start one interactive attempt. Host-key confirmation, password,
+key-passphrase, and keyboard-interactive prompts are relayed through one reusable
+application window.
+
+During startup the private askpass bridge may read an already-unlocked remembered
+secret, but it never asks Secret Service to unlock and returns an empty response for
+every unresolved prompt. A separately configured ssh-agent, `ProxyCommand`, or
+hardware-token middleware remains an external process and can display its own UI;
+the monitor cannot suppress that UI without also disabling the requested system
+OpenSSH behavior. The monitor itself never opens an authentication window at startup.
+
+An optional identity-file path and username override can be supplied while adding or
+authenticating a host. The **Remember** option calls `secret-tool`, which stores the
+value through Linux Secret Service/GNOME Keyring. Secrets are never serialized into
+the eframe configuration. If `secret-tool` or an unlocked Secret Service is not
+available, the connection still succeeds but remembering reports an error and no
+plaintext fallback is used.
+
+The add-host window offers `localhost`, manual configuration, and concrete aliases
+declared by `Host` entries in `~/.ssh/config`. `Include` files and glob patterns are
+followed recursively; wildcard-only host patterns are omitted because they are not
+directly selectable destinations. Selecting an alias keeps the alias itself as the
+SSH target, so OpenSSH resolves all matching options normally.
+
+The add button remains disabled until a live collector has authenticated, executed
+the remote loop, parsed all four required `/proc` files, and returned the available
+interfaces and devices. Failed, unreachable, or incompatible targets are not saved.
+Already-saved unavailable hosts stay configured and are retried every ten seconds.
+
+## Dashboard
+
+- one global interval: 1, 2, 3, 5, 10, 15, 30, or 60 seconds;
+- aggregate CPU and dynamic per-core detail;
+- application/kernel memory and cache as separate stacked layers;
+- network RX/TX throughput;
+- disk read/write throughput, plus IOPS and utilisation in detail;
+- at most six host cards per page and ten hosts total;
+- English and Russian localization, system/light/dark themes, and persisted host
+  order and selector preferences.
+
+There are no alerts, telemetry, update checks, tray integration, or remote writes.
+
+## Run and verify
+
+The supported target is Ubuntu 24.04 or newer.
 
 ```shell
 cargo run
+cargo test
+cargo clippy --all-targets -- -D warnings
 ```
 
-The supported development target is Ubuntu 24.04 or newer.
-
-## Translations
-
-Translations live in `assets/i18n`. English is the fallback language. Add a new
-JSON resource and register it in `src/i18n.rs` to add another language without
-changing UI code.
-
+Translations live in `assets/i18n`; English is the fallback language.

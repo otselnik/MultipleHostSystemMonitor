@@ -1,11 +1,20 @@
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    collector::{CollectorConfig, CollectorEvent, CollectorHandle},
+    ssh::{AuthOptions, AuthPrompt, AuthReply},
+};
 
 pub const MAX_HOSTS: usize = 10;
 pub const HOSTS_PER_PAGE: usize = 6;
 pub const MAX_HISTORY_POINTS: usize = 3600;
 pub const SAMPLE_INTERVALS: [u64; 8] = [1, 2, 3, 5, 10, 15, 30, 60];
+pub const PERSISTED_STATE_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MetricKind {
@@ -48,10 +57,33 @@ pub struct PersistedHost {
     pub name: String,
     pub target: String,
     pub is_local: bool,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub identity_file: Option<String>,
+    #[serde(default)]
+    pub network_interface: Option<String>,
+    #[serde(default)]
+    pub disk_device: Option<String>,
+}
+
+impl PersistedHost {
+    pub fn collector_config(&self) -> CollectorConfig {
+        CollectorConfig {
+            target: self.target.clone(),
+            is_local: self.is_local,
+            username: self.username.clone(),
+            identity_file: self.identity_file.clone(),
+            network_interface: self.network_interface.clone(),
+            disk_device: self.disk_device.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PersistedState {
+    #[serde(default)]
+    pub version: u32,
     pub hosts: Vec<PersistedHost>,
     pub sample_interval: u64,
     pub language: LanguagePreference,
@@ -61,32 +93,17 @@ pub struct PersistedState {
 impl Default for PersistedState {
     fn default() -> Self {
         Self {
-            hosts: vec![
-                PersistedHost {
-                    id: 1,
-                    name: "This computer".to_owned(),
-                    target: "local".to_owned(),
-                    is_local: true,
-                },
-                PersistedHost {
-                    id: 2,
-                    name: "build-01".to_owned(),
-                    target: "builder@example.net".to_owned(),
-                    is_local: false,
-                },
-                PersistedHost {
-                    id: 3,
-                    name: "db-primary".to_owned(),
-                    target: "db@example.net".to_owned(),
-                    is_local: false,
-                },
-                PersistedHost {
-                    id: 4,
-                    name: "edge-gateway".to_owned(),
-                    target: "edge@example.net".to_owned(),
-                    is_local: false,
-                },
-            ],
+            version: PERSISTED_STATE_VERSION,
+            hosts: vec![PersistedHost {
+                id: 1,
+                name: "This computer".to_owned(),
+                target: "local".to_owned(),
+                is_local: true,
+                username: None,
+                identity_file: None,
+                network_interface: None,
+                disk_device: None,
+            }],
             sample_interval: 1,
             language: LanguagePreference::System,
             theme: ThemePreference::System,
@@ -94,8 +111,27 @@ impl Default for PersistedState {
     }
 }
 
+impl PersistedState {
+    pub fn migrate(mut self) -> Self {
+        if self.version == 0 {
+            self.hosts.retain(|host| !is_legacy_demo_host(host));
+        }
+        self.version = PERSISTED_STATE_VERSION;
+        self
+    }
+}
+
+fn is_legacy_demo_host(host: &PersistedHost) -> bool {
+    !host.is_local
+        && matches!(
+            (host.name.as_str(), host.target.as_str()),
+            ("build-01", "builder@example.net")
+                | ("db-primary", "db@example.net")
+                | ("edge-gateway", "edge@example.net")
+        )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // The non-connected states are used by the upcoming SSH backend.
 pub enum ConnectionStatus {
     Connected,
     AuthenticationRequired,
@@ -122,45 +158,138 @@ pub struct HostRuntime {
     pub definition: PersistedHost,
     pub status: ConnectionStatus,
     pub history: VecDeque<MetricSample>,
-    phase: f64,
-    tick: u64,
-    last_update: Instant,
+    pub interfaces: Vec<String>,
+    pub devices: Vec<String>,
+    pub active_interface: String,
+    pub active_device: String,
+    pub last_error: Option<String>,
+    collector: CollectorHandle,
+    last_poll: Instant,
+    poll_pending: bool,
 }
 
 impl HostRuntime {
-    pub fn new(definition: PersistedHost, sample_interval: u64) -> Self {
-        let phase = definition.id as f64 * 0.71;
-        let mut history = VecDeque::with_capacity(MAX_HISTORY_POINTS);
-        let prefill_points = 360;
-        for tick in 0..prefill_points {
-            let timestamp = -((prefill_points - tick) as f64 * sample_interval as f64);
-            history.push_back(generate_sample(tick, timestamp, phase));
-        }
+    pub fn new(definition: PersistedHost) -> Self {
+        let collector = CollectorHandle::start(definition.collector_config(), false);
+        Self::from_collector(definition, collector, ConnectionStatus::Connecting)
+    }
 
+    pub fn from_tested_collector(
+        definition: PersistedHost,
+        collector: CollectorHandle,
+        interfaces: Vec<String>,
+        devices: Vec<String>,
+    ) -> Self {
+        let mut runtime = Self::from_collector(definition, collector, ConnectionStatus::Connected);
+        runtime.interfaces = interfaces;
+        runtime.devices = devices;
+        runtime
+    }
+
+    fn from_collector(
+        definition: PersistedHost,
+        collector: CollectorHandle,
+        status: ConnectionStatus,
+    ) -> Self {
         Self {
             definition,
-            status: ConnectionStatus::Connected,
-            history,
-            phase,
-            tick: prefill_points,
-            last_update: Instant::now(),
+            status,
+            history: VecDeque::with_capacity(MAX_HISTORY_POINTS),
+            interfaces: Vec::new(),
+            devices: Vec::new(),
+            active_interface: "-".to_owned(),
+            active_device: "-".to_owned(),
+            last_error: None,
+            collector,
+            last_poll: Instant::now(),
+            poll_pending: false,
         }
     }
 
-    pub fn update_if_due(&mut self, sample_interval: u64, timestamp: f64) {
-        if self.status != ConnectionStatus::Connected
-            || self.last_update.elapsed().as_secs_f64() < sample_interval as f64
+    pub fn poll_if_due(&mut self, sample_interval: u64) {
+        if self.status == ConnectionStatus::Connected
+            && !self.poll_pending
+            && self.last_poll.elapsed() >= Duration::from_secs(sample_interval)
         {
-            return;
+            self.collector.poll();
+            self.last_poll = Instant::now();
+            self.poll_pending = true;
         }
+    }
 
-        self.history
-            .push_back(generate_sample(self.tick, timestamp, self.phase));
-        self.tick += 1;
-        self.last_update = Instant::now();
-        if self.history.len() > MAX_HISTORY_POINTS {
-            self.history.pop_front();
+    pub fn drain_events(&mut self, timestamp: f64) -> Vec<AuthPrompt> {
+        let mut prompts = Vec::new();
+        while let Some(event) = self.collector.try_next() {
+            match event {
+                CollectorEvent::Connecting => self.status = ConnectionStatus::Connecting,
+                CollectorEvent::Connected {
+                    interfaces,
+                    devices,
+                } => {
+                    self.status = ConnectionStatus::Connected;
+                    self.poll_pending = false;
+                    self.interfaces = interfaces;
+                    self.devices = devices;
+                    self.last_error = None;
+                    self.last_poll = Instant::now();
+                }
+                CollectorEvent::AuthenticationRequired(error) => {
+                    self.status = ConnectionStatus::AuthenticationRequired;
+                    self.poll_pending = false;
+                    self.last_error = Some(error);
+                }
+                CollectorEvent::Unavailable(error) => {
+                    self.status = ConnectionStatus::Unavailable;
+                    self.poll_pending = false;
+                    self.last_error = Some(error);
+                }
+                CollectorEvent::AuthPrompt(prompt) => prompts.push(prompt),
+                CollectorEvent::Warning(warning) => self.last_error = Some(warning),
+                CollectorEvent::Sample(values) => {
+                    self.poll_pending = false;
+                    self.active_interface = values.network_interface;
+                    self.active_device = values.disk_device;
+                    self.interfaces = values.interfaces;
+                    self.devices = values.devices;
+                    self.history.push_back(MetricSample {
+                        timestamp,
+                        cpu: values.cpu,
+                        cpu_cores: values.cpu_cores,
+                        memory_used: values.memory_used,
+                        memory_cache: values.memory_cache,
+                        network_rx: values.network_rx,
+                        network_tx: values.network_tx,
+                        disk_read: values.disk_read,
+                        disk_write: values.disk_write,
+                        disk_iops: values.disk_iops,
+                        disk_utilisation: values.disk_utilisation,
+                    });
+                    if self.history.len() > MAX_HISTORY_POINTS {
+                        self.history.pop_front();
+                    }
+                }
+            }
         }
+        prompts
+    }
+
+    pub fn authenticate(&mut self) {
+        self.status = ConnectionStatus::Connecting;
+        self.collector.authenticate(AuthOptions {
+            username: self.definition.username.clone(),
+            identity_file: self.definition.identity_file.clone(),
+        });
+    }
+
+    pub fn reply_to_authentication(&self, reply: AuthReply) -> bool {
+        self.collector.reply_to_authentication(reply)
+    }
+
+    pub fn update_selection(&self) {
+        self.collector.update_selection(
+            self.definition.network_interface.clone(),
+            self.definition.disk_device.clone(),
+        );
     }
 
     pub fn latest(&self) -> Option<&MetricSample> {
@@ -168,30 +297,41 @@ impl HostRuntime {
     }
 }
 
-fn generate_sample(tick: u64, timestamp: f64, phase: f64) -> MetricSample {
-    let t = tick as f64;
-    let wave = |period: f64, offset: f64| ((t / period) + phase + offset).sin();
-    let positive_wave = |period: f64, offset: f64| (wave(period, offset) + 1.0) * 0.5;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let cpu = (42.0 + wave(11.0, 0.0) * 22.0 + wave(3.7, 1.0) * 7.0).clamp(2.0, 98.0);
-    let cpu_cores = (0..8)
-        .map(|core| (cpu + wave(2.5 + core as f64 * 0.4, core as f64) * 18.0).clamp(0.0, 100.0))
-        .collect();
+    fn remote(id: u64, name: &str, target: &str) -> PersistedHost {
+        PersistedHost {
+            id,
+            name: name.to_owned(),
+            target: target.to_owned(),
+            is_local: false,
+            username: None,
+            identity_file: None,
+            network_interface: None,
+            disk_device: None,
+        }
+    }
 
-    let memory_used = (48.0 + wave(89.0, 0.3) * 7.0).clamp(20.0, 75.0);
-    let memory_cache = (18.0 + wave(43.0, 2.1) * 4.0).clamp(8.0, 25.0);
-
-    MetricSample {
-        timestamp,
-        cpu,
-        cpu_cores,
-        memory_used,
-        memory_cache,
-        network_rx: 3.0 + positive_wave(5.2, 0.2).powi(4) * (62.0 + phase * 5.0),
-        network_tx: 1.0 + positive_wave(7.4, 1.7).powi(5) * (34.0 + phase * 3.0),
-        disk_read: 0.5 + positive_wave(6.1, 0.8).powi(6) * (85.0 + phase * 2.0),
-        disk_write: 0.3 + positive_wave(8.7, 2.7).powi(7) * (48.0 + phase * 2.0),
-        disk_iops: 20.0 + positive_wave(4.3, 0.1) * 550.0,
-        disk_utilisation: (12.0 + positive_wave(6.7, 1.2) * 72.0).clamp(0.0, 100.0),
+    #[test]
+    fn migration_removes_only_exact_prototype_hosts() {
+        let mut state = PersistedState {
+            version: 0,
+            ..Default::default()
+        };
+        state
+            .hosts
+            .push(remote(2, "build-01", "builder@example.net"));
+        state.hosts.push(remote(3, "production", "db@example.net"));
+        state
+            .hosts
+            .push(remote(4, "db-primary", "real-db.example.net"));
+        let migrated = state.migrate();
+        assert_eq!(migrated.version, PERSISTED_STATE_VERSION);
+        assert_eq!(migrated.hosts.len(), 3);
+        assert!(migrated.hosts.iter().any(|host| host.is_local));
+        assert!(migrated.hosts.iter().any(|host| host.name == "production"));
+        assert!(migrated.hosts.iter().any(|host| host.name == "db-primary"));
     }
 }

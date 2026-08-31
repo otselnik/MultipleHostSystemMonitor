@@ -4,11 +4,14 @@ use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, Vec2};
 use egui_plot::{Line, Plot, PlotPoints};
 
 use crate::{
+    collector::{CollectorEvent, CollectorHandle},
     i18n::{TranslationCatalog, system_language},
     model::{
         ConnectionStatus, HOSTS_PER_PAGE, HostRuntime, LanguagePreference, MAX_HOSTS, MetricKind,
-        PersistedHost, PersistedState, SAMPLE_INTERVALS, ThemePreference,
+        PERSISTED_STATE_VERSION, PersistedHost, PersistedState, SAMPLE_INTERVALS, ThemePreference,
     },
+    ssh::{AuthPrompt, AuthReply, PromptKind},
+    ssh_config,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,9 +26,57 @@ struct AddHostDialog {
     open: bool,
     name: String,
     target: String,
+    username: String,
+    identity_file: String,
     local: bool,
     tested: bool,
-    error: bool,
+    testing: bool,
+    error: Option<String>,
+    test_collector: Option<CollectorHandle>,
+    interfaces: Vec<String>,
+    devices: Vec<String>,
+    known_hosts: Vec<String>,
+    source: HostSource,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum HostSource {
+    #[default]
+    Manual,
+    Local,
+    SshConfig(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthContext {
+    Existing(u64),
+    AddTest,
+}
+
+struct AuthenticationDialog {
+    open: bool,
+    context: AuthContext,
+    username: String,
+    identity_file: String,
+    started: bool,
+    prompt: Option<AuthPrompt>,
+    response: String,
+    remember: bool,
+}
+
+impl Default for AuthenticationDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            context: AuthContext::AddTest,
+            username: String::new(),
+            identity_file: String::new(),
+            started: false,
+            prompt: None,
+            response: String::new(),
+            remember: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -33,6 +84,7 @@ struct CardActions {
     detail: Option<(u64, MetricKind)>,
     delete: Option<u64>,
     move_before: Option<(u64, u64)>,
+    authenticate: Option<u64>,
     add: bool,
 }
 
@@ -49,6 +101,7 @@ pub struct MultiHostMonitorApp {
     current_page: usize,
     settings_open: bool,
     add_host: AddHostDialog,
+    authentication: AuthenticationDialog,
     next_host_id: u64,
 }
 
@@ -57,7 +110,8 @@ impl MultiHostMonitorApp {
         let persisted = cc
             .storage
             .and_then(|storage| eframe::get_value::<PersistedState>(storage, eframe::APP_KEY))
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .migrate();
         let sample_interval = if SAMPLE_INTERVALS.contains(&persisted.sample_interval) {
             persisted.sample_interval
         } else {
@@ -74,7 +128,7 @@ impl MultiHostMonitorApp {
             .hosts
             .into_iter()
             .take(MAX_HOSTS)
-            .map(|host| HostRuntime::new(host, sample_interval))
+            .map(HostRuntime::new)
             .collect();
         cc.egui_ctx.global_style_mut(|style| {
             style.spacing.item_spacing = Vec2::new(8.0, 8.0);
@@ -96,6 +150,7 @@ impl MultiHostMonitorApp {
             current_page: 0,
             settings_open: false,
             add_host: AddHostDialog::default(),
+            authentication: AuthenticationDialog::default(),
             next_host_id,
         }
     }
@@ -278,6 +333,9 @@ impl MultiHostMonitorApp {
         if let Some((source, target)) = actions.move_before {
             self.move_host_before(source, target);
         }
+        if let Some(host_id) = actions.authenticate {
+            self.open_authentication(host_id);
+        }
         if actions.add {
             self.open_add_dialog();
         }
@@ -288,9 +346,10 @@ impl MultiHostMonitorApp {
         root_ui: &mut egui::Ui,
         catalog: &TranslationCatalog,
         language: &str,
-    ) -> Option<(u64, MetricKind)> {
+    ) -> (Option<(u64, MetricKind)>, Option<u64>) {
         let shared_max = shared_metric_maximum(&self.hosts, self.overview_metric);
         let mut detail = None;
+        let mut authenticate = None;
         egui::CentralPanel::default().show(root_ui, |ui| {
             if self.hosts.is_empty() {
                 ui.centered_and_justified(|ui| {
@@ -314,7 +373,15 @@ impl MultiHostMonitorApp {
                                         .inner_margin(9.0)
                                         .show(column, |ui| {
                                             ui.set_min_height(row_height - 20.0);
-                                            host_heading(ui, host, catalog, language, false, None);
+                                            host_heading(
+                                                ui,
+                                                host,
+                                                catalog,
+                                                language,
+                                                false,
+                                                None,
+                                                Some(&mut authenticate),
+                                            );
                                             if plot_metric(
                                                 ui,
                                                 host,
@@ -339,7 +406,7 @@ impl MultiHostMonitorApp {
                     }
                 });
         });
-        detail
+        (detail, authenticate)
     }
 
     fn render_detail(
@@ -360,27 +427,93 @@ impl MultiHostMonitorApp {
             }
             ui.add_space(6.0);
 
-            let Some(host) = self.hosts.iter().find(|host| host.definition.id == host_id) else {
+            let Some(host_index) = self
+                .hosts
+                .iter()
+                .position(|host| host.definition.id == host_id)
+            else {
                 self.view = MainView::Dashboard;
                 return;
             };
+            let host = &mut self.hosts[host_index];
 
             ui.horizontal(|ui| {
                 ui.heading(&host.definition.name);
                 ui.label(RichText::new(&host.definition.target).weak());
             });
             ui.heading(catalog.text(language, metric.label_key()));
+            let previous_interface = host.definition.network_interface.clone();
+            let previous_device = host.definition.disk_device.clone();
             match metric {
                 MetricKind::Cpu => {
                     ui.label(catalog.text(language, "detail.cores"));
                 }
                 MetricKind::Network => {
-                    ui.label(catalog.text(language, "detail.interface"));
+                    ui.horizontal(|ui| {
+                        ui.label(catalog.text(language, "detail.interface"));
+                        let selected =
+                            host.definition
+                                .network_interface
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "{} ({})",
+                                        catalog.text(language, "detail.auto"),
+                                        host.active_interface
+                                    )
+                                });
+                        egui::ComboBox::from_id_salt(("network-interface", host_id))
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut host.definition.network_interface,
+                                    None,
+                                    catalog.text(language, "detail.auto"),
+                                );
+                                for interface in &host.interfaces {
+                                    ui.selectable_value(
+                                        &mut host.definition.network_interface,
+                                        Some(interface.clone()),
+                                        interface,
+                                    );
+                                }
+                            });
+                    });
                 }
                 MetricKind::Disk => {
-                    ui.label(catalog.text(language, "detail.device"));
+                    ui.horizontal(|ui| {
+                        ui.label(catalog.text(language, "detail.device"));
+                        let selected = host.definition.disk_device.clone().unwrap_or_else(|| {
+                            format!(
+                                "{} ({})",
+                                catalog.text(language, "detail.auto"),
+                                host.active_device
+                            )
+                        });
+                        egui::ComboBox::from_id_salt(("disk-device", host_id))
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut host.definition.disk_device,
+                                    None,
+                                    catalog.text(language, "detail.auto"),
+                                );
+                                for device in &host.devices {
+                                    ui.selectable_value(
+                                        &mut host.definition.disk_device,
+                                        Some(device.clone()),
+                                        device,
+                                    );
+                                }
+                            });
+                    });
                 }
                 MetricKind::Memory => {}
+            }
+            if previous_interface != host.definition.network_interface
+                || previous_device != host.definition.disk_device
+            {
+                host.update_selection();
             }
             ui.separator();
 
@@ -490,9 +623,66 @@ impl MultiHostMonitorApp {
                     return;
                 }
 
+                let previous_source = self.add_host.source.clone();
+                ui.horizontal(|ui| {
+                    ui.label(tr("add.source"));
+                    let selected = match &self.add_host.source {
+                        HostSource::Manual => tr("add.source_manual").to_owned(),
+                        HostSource::Local => tr("add.source_local").to_owned(),
+                        HostSource::SshConfig(alias) => alias.clone(),
+                    };
+                    egui::ComboBox::from_id_salt("add-host-source")
+                        .width(280.0)
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.add_host.source,
+                                HostSource::Manual,
+                                tr("add.source_manual"),
+                            );
+                            ui.selectable_value(
+                                &mut self.add_host.source,
+                                HostSource::Local,
+                                tr("add.source_local"),
+                            );
+                            if !self.add_host.known_hosts.is_empty() {
+                                ui.separator();
+                            }
+                            for alias in &self.add_host.known_hosts {
+                                ui.selectable_value(
+                                    &mut self.add_host.source,
+                                    HostSource::SshConfig(alias.clone()),
+                                    alias,
+                                );
+                            }
+                        });
+                });
+                let preset_changed = previous_source != self.add_host.source;
+                if preset_changed {
+                    match self.add_host.source.clone() {
+                        HostSource::Manual => {}
+                        HostSource::Local => {
+                            self.add_host.local = true;
+                            self.add_host.name = tr("add.local_name").to_owned();
+                            self.add_host.target.clear();
+                            self.add_host.username.clear();
+                            self.add_host.identity_file.clear();
+                        }
+                        HostSource::SshConfig(alias) => {
+                            self.add_host.local = false;
+                            self.add_host.name.clone_from(&alias);
+                            self.add_host.target = alias;
+                            self.add_host.username.clear();
+                            self.add_host.identity_file.clear();
+                        }
+                    }
+                }
+
                 let local_changed = ui
                     .checkbox(&mut self.add_host.local, tr("add.local"))
                     .changed();
+                let mut fields_changed = preset_changed || local_changed;
+                let mut manually_changed = local_changed;
                 ui.add_space(6.0);
                 egui::Grid::new("add-host-grid")
                     .num_columns(2)
@@ -500,7 +690,8 @@ impl MultiHostMonitorApp {
                     .show(ui, |ui| {
                         ui.label(tr("add.name"));
                         if ui.text_edit_singleline(&mut self.add_host.name).changed() {
-                            self.add_host.tested = false;
+                            fields_changed = true;
+                            manually_changed = true;
                         }
                         ui.end_row();
 
@@ -513,31 +704,87 @@ impl MultiHostMonitorApp {
                             )
                             .changed()
                         {
-                            self.add_host.tested = false;
+                            fields_changed = true;
+                            manually_changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.add_enabled(!self.add_host.local, egui::Label::new(tr("add.username")));
+                        if ui
+                            .add_enabled(
+                                !self.add_host.local,
+                                egui::TextEdit::singleline(&mut self.add_host.username),
+                            )
+                            .changed()
+                        {
+                            fields_changed = true;
+                            manually_changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.add_enabled(!self.add_host.local, egui::Label::new(tr("add.identity")));
+                        if ui
+                            .add_enabled(
+                                !self.add_host.local,
+                                egui::TextEdit::singleline(&mut self.add_host.identity_file)
+                                    .hint_text("/home/user/.ssh/id_ed25519"),
+                            )
+                            .changed()
+                        {
+                            fields_changed = true;
+                            manually_changed = true;
                         }
                         ui.end_row();
                     });
-                if local_changed {
+                if manually_changed {
+                    self.add_host.source = HostSource::Manual;
+                }
+                if fields_changed {
                     self.add_host.tested = false;
+                    self.add_host.testing = false;
+                    self.add_host.error = None;
+                    self.add_host.test_collector = None;
                 }
 
                 ui.add_space(8.0);
-                if self.add_host.error {
-                    ui.colored_label(Color32::LIGHT_RED, tr("add.test_error"));
+                if let Some(error) = &self.add_host.error {
+                    ui.colored_label(Color32::LIGHT_RED, error);
                 } else if self.add_host.tested {
                     ui.colored_label(Color32::LIGHT_GREEN, tr("add.test_ok"));
+                } else if self.add_host.testing {
+                    ui.colored_label(Color32::LIGHT_BLUE, tr("add.testing"));
                 } else {
                     ui.label(RichText::new(tr("add.test_required")).weak());
                 }
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button(tr("action.test")).clicked() {
+                    if ui
+                        .add_enabled(!self.add_host.testing, egui::Button::new(tr("action.test")))
+                        .clicked()
+                    {
                         let valid_name = !self.add_host.name.trim().is_empty();
                         let valid_target =
                             self.add_host.local || !self.add_host.target.trim().is_empty();
-                        self.add_host.tested = valid_name && valid_target;
-                        self.add_host.error = !self.add_host.tested;
+                        if valid_name
+                            && valid_target
+                            && !self.add_host.target.trim().starts_with('-')
+                        {
+                            let definition = self.pending_host_definition();
+                            self.add_host.test_collector =
+                                Some(CollectorHandle::start(definition.collector_config(), true));
+                            self.add_host.testing = true;
+                            self.add_host.tested = false;
+                            self.add_host.error = None;
+                            self.authentication = AuthenticationDialog {
+                                open: true,
+                                context: AuthContext::AddTest,
+                                started: true,
+                                ..Default::default()
+                            };
+                        } else {
+                            self.add_host.error = Some(tr("add.test_error").to_owned());
+                        }
                     }
                     if ui
                         .add_enabled(
@@ -546,20 +793,19 @@ impl MultiHostMonitorApp {
                         )
                         .clicked()
                     {
-                        let target = if self.add_host.local {
-                            "local".to_owned()
-                        } else {
-                            self.add_host.target.trim().to_owned()
-                        };
-                        let definition = PersistedHost {
-                            id: self.next_host_id,
-                            name: self.add_host.name.trim().to_owned(),
-                            target,
-                            is_local: self.add_host.local,
-                        };
+                        let definition = self.pending_host_definition();
                         self.next_host_id += 1;
-                        self.hosts
-                            .push(HostRuntime::new(definition, self.sample_interval));
+                        let collector = self
+                            .add_host
+                            .test_collector
+                            .take()
+                            .expect("tested host must retain its collector");
+                        self.hosts.push(HostRuntime::from_tested_collector(
+                            definition,
+                            collector,
+                            self.add_host.interfaces.clone(),
+                            self.add_host.devices.clone(),
+                        ));
                         self.current_page = (self.hosts.len() - 1) / HOSTS_PER_PAGE;
                         close = true;
                     }
@@ -568,15 +814,295 @@ impl MultiHostMonitorApp {
                     }
                 });
             });
+        if !open {
+            close = true;
+        }
         self.add_host.open = open && !close;
         if close {
+            if self.authentication.context == AuthContext::AddTest {
+                self.authentication.open = false;
+            }
             self.add_host = AddHostDialog::default();
         }
     }
 
+    fn pending_host_definition(&self) -> PersistedHost {
+        let optional = |value: &str| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        };
+        PersistedHost {
+            id: self.next_host_id,
+            name: self.add_host.name.trim().to_owned(),
+            target: if self.add_host.local {
+                "local".to_owned()
+            } else {
+                self.add_host.target.trim().to_owned()
+            },
+            is_local: self.add_host.local,
+            username: optional(&self.add_host.username),
+            identity_file: optional(&self.add_host.identity_file),
+            network_interface: None,
+            disk_device: None,
+        }
+    }
+
+    fn process_collector_events(&mut self, timestamp: f64) {
+        let mut host_prompts = Vec::new();
+        for host in &mut self.hosts {
+            let host_id = host.definition.id;
+            host_prompts.extend(
+                host.drain_events(timestamp)
+                    .into_iter()
+                    .map(|prompt| (host_id, prompt)),
+            );
+        }
+        for (host_id, prompt) in host_prompts {
+            self.authentication.open = true;
+            self.authentication.context = AuthContext::Existing(host_id);
+            self.authentication.started = true;
+            self.authentication.prompt = Some(prompt);
+            self.authentication.response.clear();
+            self.authentication.remember = false;
+        }
+        if let AuthContext::Existing(host_id) = self.authentication.context
+            && self.authentication.started
+            && self
+                .hosts
+                .iter()
+                .find(|host| host.definition.id == host_id)
+                .is_some_and(|host| {
+                    matches!(
+                        host.status,
+                        ConnectionStatus::Connected
+                            | ConnectionStatus::AuthenticationRequired
+                            | ConnectionStatus::Unavailable
+                    )
+                })
+        {
+            self.authentication.open = false;
+            self.authentication.prompt = None;
+        }
+
+        loop {
+            let event = self
+                .add_host
+                .test_collector
+                .as_ref()
+                .and_then(CollectorHandle::try_next);
+            let Some(event) = event else { break };
+            match event {
+                CollectorEvent::Connecting => self.add_host.testing = true,
+                CollectorEvent::Connected {
+                    interfaces,
+                    devices,
+                } => {
+                    self.add_host.testing = false;
+                    self.add_host.tested = true;
+                    self.add_host.interfaces = interfaces;
+                    self.add_host.devices = devices;
+                    self.add_host.error = None;
+                    if self.authentication.context == AuthContext::AddTest {
+                        self.authentication.open = false;
+                        self.authentication.prompt = None;
+                    }
+                }
+                CollectorEvent::AuthenticationRequired(error)
+                | CollectorEvent::Unavailable(error) => {
+                    self.add_host.testing = false;
+                    self.add_host.tested = false;
+                    self.add_host.error = Some(error);
+                    self.add_host.test_collector = None;
+                    if self.authentication.context == AuthContext::AddTest {
+                        self.authentication.open = false;
+                    }
+                }
+                CollectorEvent::AuthPrompt(prompt) => {
+                    self.authentication.open = true;
+                    self.authentication.context = AuthContext::AddTest;
+                    self.authentication.started = true;
+                    self.authentication.prompt = Some(prompt);
+                    self.authentication.response.clear();
+                    self.authentication.remember = false;
+                }
+                CollectorEvent::Warning(warning) => self.add_host.error = Some(warning),
+                CollectorEvent::Sample(_) => {}
+            }
+        }
+    }
+
+    fn open_authentication(&mut self, host_id: u64) {
+        let Some(host) = self.hosts.iter().find(|host| host.definition.id == host_id) else {
+            return;
+        };
+        self.authentication = AuthenticationDialog {
+            open: true,
+            context: AuthContext::Existing(host_id),
+            username: host.definition.username.clone().unwrap_or_default(),
+            identity_file: host.definition.identity_file.clone().unwrap_or_default(),
+            ..Default::default()
+        };
+    }
+
+    fn render_authentication(
+        &mut self,
+        ctx: &egui::Context,
+        catalog: &TranslationCatalog,
+        language: &str,
+    ) {
+        if !self.authentication.open {
+            return;
+        }
+        let tr = |key| catalog.text(language, key);
+        let auth_target = match self.authentication.context {
+            AuthContext::Existing(host_id) => self
+                .hosts
+                .iter()
+                .find(|host| host.definition.id == host_id)
+                .map(|host| format!("{} ({})", host.definition.name, host.definition.target))
+                .unwrap_or_default(),
+            AuthContext::AddTest => format!(
+                "{} ({})",
+                self.add_host.name.trim(),
+                if self.add_host.local {
+                    "local"
+                } else {
+                    self.add_host.target.trim()
+                }
+            ),
+        };
+        let mut open = true;
+        let mut reply = None;
+        egui::Window::new(tr("auth.title"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(tr("auth.host"));
+                    ui.strong(&auth_target);
+                });
+                ui.separator();
+                if !self.authentication.started {
+                    ui.label(tr("auth.explanation"));
+                    egui::Grid::new("authentication-setup")
+                        .num_columns(2)
+                        .spacing([12.0, 10.0])
+                        .show(ui, |ui| {
+                            ui.label(tr("add.username"));
+                            ui.text_edit_singleline(&mut self.authentication.username);
+                            ui.end_row();
+                            ui.label(tr("add.identity"));
+                            ui.text_edit_singleline(&mut self.authentication.identity_file);
+                            ui.end_row();
+                        });
+                    if ui.button(tr("auth.connect")).clicked()
+                        && let AuthContext::Existing(host_id) = self.authentication.context
+                        && let Some(host) = self
+                            .hosts
+                            .iter_mut()
+                            .find(|host| host.definition.id == host_id)
+                    {
+                        host.definition.username = non_empty(&self.authentication.username);
+                        host.definition.identity_file =
+                            non_empty(&self.authentication.identity_file);
+                        host.authenticate();
+                        self.authentication.started = true;
+                    }
+                    return;
+                }
+
+                let Some(prompt) = self.authentication.prompt.as_ref() else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(tr("auth.waiting"));
+                    });
+                    return;
+                };
+                ui.label(&prompt.text);
+                ui.add_space(8.0);
+                if prompt.kind == PromptKind::HostConfirmation {
+                    ui.horizontal(|ui| {
+                        if ui.button(tr("auth.trust")).clicked() {
+                            reply = Some(AuthReply {
+                                value: "yes".to_owned(),
+                                remember: false,
+                            });
+                        }
+                        if ui.button(tr("action.cancel")).clicked() {
+                            reply = Some(AuthReply {
+                                value: "no".to_owned(),
+                                remember: false,
+                            });
+                        }
+                    });
+                } else {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.authentication.response)
+                            .password(true)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if matches!(prompt.kind, PromptKind::Password | PromptKind::Passphrase) {
+                        ui.checkbox(&mut self.authentication.remember, tr("auth.remember"));
+                        ui.label(RichText::new(tr("auth.secret_service")).small().weak());
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button(tr("auth.submit")).clicked() {
+                            reply = Some(AuthReply {
+                                value: self.authentication.response.clone(),
+                                remember: self.authentication.remember,
+                            });
+                        }
+                        if ui.button(tr("action.cancel")).clicked() {
+                            reply = Some(AuthReply {
+                                value: String::new(),
+                                remember: false,
+                            });
+                        }
+                    });
+                }
+            });
+        if let Some(reply) = reply {
+            self.send_authentication_reply(reply);
+            self.authentication.prompt = None;
+            self.authentication.response.clear();
+            self.authentication.remember = false;
+        }
+        if !open {
+            if self.authentication.prompt.is_some() {
+                self.send_authentication_reply(AuthReply {
+                    value: String::new(),
+                    remember: false,
+                });
+            }
+            self.authentication.open = false;
+        }
+    }
+
+    fn send_authentication_reply(&self, reply: AuthReply) {
+        match self.authentication.context {
+            AuthContext::Existing(host_id) => {
+                if let Some(host) = self.hosts.iter().find(|host| host.definition.id == host_id) {
+                    host.reply_to_authentication(reply);
+                }
+            }
+            AuthContext::AddTest => {
+                if let Some(collector) = self.add_host.test_collector.as_ref() {
+                    collector.reply_to_authentication(reply);
+                }
+            }
+        }
+    }
+
     fn open_add_dialog(&mut self) {
+        let known_hosts = ssh_config::configured_hosts()
+            .into_iter()
+            .filter(|host| !host.eq_ignore_ascii_case("localhost"))
+            .collect();
         self.add_host = AddHostDialog {
             open: true,
+            known_hosts,
             ..Default::default()
         };
     }
@@ -603,6 +1129,7 @@ impl MultiHostMonitorApp {
 
     fn persisted_state(&self) -> PersistedState {
         PersistedState {
+            version: PERSISTED_STATE_VERSION,
             hosts: self
                 .hosts
                 .iter()
@@ -622,10 +1149,11 @@ impl eframe::App for MultiHostMonitorApp {
         let catalog = self.translations.clone();
         let language = self.effective_language().to_owned();
 
+        let elapsed = self.started_at.elapsed().as_secs_f64();
+        self.process_collector_events(elapsed);
         if !self.paused {
-            let elapsed = self.started_at.elapsed().as_secs_f64();
             for host in &mut self.hosts {
-                host.update_if_due(self.sample_interval, elapsed);
+                host.poll_if_due(self.sample_interval);
             }
         }
 
@@ -633,8 +1161,12 @@ impl eframe::App for MultiHostMonitorApp {
         match self.view {
             MainView::Dashboard => self.render_dashboard(ui, &catalog, &language),
             MainView::MetricOverview => {
-                if let Some((host_id, metric)) = self.render_overview(ui, &catalog, &language) {
+                let (detail, authenticate) = self.render_overview(ui, &catalog, &language);
+                if let Some((host_id, metric)) = detail {
                     self.view = MainView::Detail { host_id, metric };
+                }
+                if let Some(host_id) = authenticate {
+                    self.open_authentication(host_id);
                 }
             }
             MainView::Detail { host_id, metric } => {
@@ -643,6 +1175,7 @@ impl eframe::App for MultiHostMonitorApp {
         }
         self.render_settings(&ctx, &catalog, &language);
         self.render_add_host(&ctx, &catalog, &language);
+        self.render_authentication(&ctx, &catalog, &language);
 
         ctx.request_repaint_after(Duration::from_millis(100));
     }
@@ -650,6 +1183,11 @@ impl eframe::App for MultiHostMonitorApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, eframe::APP_KEY, &self.persisted_state());
     }
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 fn render_host_layout(
@@ -783,11 +1321,7 @@ fn render_host_row(
             };
 
             let (_, payload) = column.dnd_drop_zone::<u64, _>(egui::Frame::NONE, |ui| {
-                ui.dnd_drag_source(
-                    egui::Id::new(("host-card", host.definition.id)),
-                    host.definition.id,
-                    |ui| render_host_card(ui, host, height, catalog, language, actions),
-                );
+                render_host_card(ui, host, height, catalog, language, actions);
             });
             if let Some(source_id) = payload
                 && *source_id != host.definition.id
@@ -811,7 +1345,15 @@ fn render_host_card(
         .inner_margin(9.0)
         .show(ui, |ui| {
             ui.set_min_height(height - 20.0);
-            host_heading(ui, host, catalog, language, true, Some(&mut actions.delete));
+            host_heading(
+                ui,
+                host,
+                catalog,
+                language,
+                true,
+                Some(&mut actions.delete),
+                Some(&mut actions.authenticate),
+            );
             ui.separator();
 
             let plot_height = ((height - 100.0) / 2.0).max(105.0);
@@ -844,10 +1386,18 @@ fn host_heading(
     language: &str,
     draggable: bool,
     delete: Option<&mut Option<u64>>,
+    authenticate: Option<&mut Option<u64>>,
 ) {
     ui.horizontal(|ui| {
         if draggable {
-            ui.label(RichText::new("⠿").weak());
+            ui.dnd_drag_source(
+                egui::Id::new(("host-card", host.definition.id)),
+                host.definition.id,
+                |ui| {
+                    ui.label(RichText::new("⠿").weak())
+                        .on_hover_text(catalog.text(language, "action.reorder"));
+                },
+            );
         }
         ui.strong(&host.definition.name);
         ui.label(RichText::new(&host.definition.target).small().weak());
@@ -868,7 +1418,27 @@ fn host_heading(
                 ConnectionStatus::Connecting => (Color32::LIGHT_BLUE, "status.connecting"),
                 ConnectionStatus::Unavailable => (Color32::LIGHT_RED, "status.unavailable"),
             };
-            ui.colored_label(color, format!("● {}", catalog.text(language, key)));
+            let label = format!("● {}", catalog.text(language, key));
+            if host.status == ConnectionStatus::AuthenticationRequired {
+                if ui
+                    .button(RichText::new(label).color(color))
+                    .on_hover_text(
+                        host.last_error
+                            .as_deref()
+                            .unwrap_or_else(|| catalog.text(language, key)),
+                    )
+                    .clicked()
+                    && let Some(authenticate) = authenticate
+                {
+                    *authenticate = Some(host.definition.id);
+                }
+            } else {
+                ui.colored_label(color, label).on_hover_text(
+                    host.last_error
+                        .as_deref()
+                        .unwrap_or_else(|| catalog.text(language, key)),
+                );
+            }
         });
     });
 }
@@ -953,11 +1523,14 @@ fn plot_metric(
                 Color32::from_rgb(252, 205, 229),
                 Color32::from_rgb(190, 186, 218),
             ];
-            for (core, color) in CORE_COLORS.into_iter().enumerate() {
+            for core in 0..latest.cpu_cores.len() {
                 let points = history_points(host, point_limit, |sample| {
                     sample.cpu_cores.get(core).copied().unwrap_or_default()
                 });
-                plot_ui.line(Line::new(format!("CPU {core}"), points).color(color));
+                plot_ui.line(
+                    Line::new(format!("CPU {core}"), points)
+                        .color(CORE_COLORS[core % CORE_COLORS.len()]),
+                );
             }
         }
         MetricKind::Cpu => {
