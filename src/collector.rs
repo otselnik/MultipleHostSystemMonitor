@@ -11,7 +11,7 @@ use std::{
 use crate::{
     metrics::{
         MetricValues, ProcSnapshot, available_devices, available_interfaces, compute_metrics,
-        parse_procfs,
+        parse_procfs, parse_zfs_arc_size,
     },
     ssh::{
         AuthMode, AuthOptions, AuthPrompt, AuthReply, SshSession, looks_like_authentication_error,
@@ -29,6 +29,7 @@ pub struct CollectorConfig {
     pub identity_file: Option<String>,
     pub network_interface: Option<String>,
     pub disk_device: Option<String>,
+    pub include_zfs_arc: bool,
 }
 
 #[derive(Debug)]
@@ -51,6 +52,7 @@ enum CollectorCommand {
     UpdateSelection {
         network_interface: Option<String>,
         disk_device: Option<String>,
+        include_zfs_arc: bool,
     },
     Stop,
 }
@@ -91,10 +93,16 @@ impl CollectorHandle {
         let _ = self.commands.send(CollectorCommand::Authenticate(options));
     }
 
-    pub fn update_selection(&self, network_interface: Option<String>, disk_device: Option<String>) {
+    pub fn update_selection(
+        &self,
+        network_interface: Option<String>,
+        disk_device: Option<String>,
+        include_zfs_arc: bool,
+    ) {
         let _ = self.commands.send(CollectorCommand::UpdateSelection {
             network_interface,
             disk_device,
+            include_zfs_arc,
         });
     }
 
@@ -174,9 +182,11 @@ fn run_collector(
             Ok(CollectorCommand::UpdateSelection {
                 network_interface,
                 disk_device,
+                include_zfs_arc,
             }) => {
                 config.network_interface = network_interface;
                 config.disk_device = disk_device;
+                config.include_zfs_arc = include_zfs_arc;
             }
             Ok(CollectorCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -214,13 +224,7 @@ fn connect(
             } else {
                 SNAPSHOT_TIMEOUT
             }) {
-                Ok(frame) => parse_procfs(
-                    &frame.stat,
-                    &frame.meminfo,
-                    &frame.net_dev,
-                    &frame.diskstats,
-                )
-                .map(|snapshot| (snapshot, Some(ssh))),
+                Ok(frame) => parse_frame(&frame).map(|snapshot| (snapshot, Some(ssh))),
                 Err(error) => Err(format!("{error}; {}", ssh.failure_text())),
             },
         )
@@ -258,14 +262,7 @@ fn sample(
     let current = match active.ssh.as_mut() {
         Some(ssh) => ssh
             .request_snapshot(SNAPSHOT_TIMEOUT)
-            .and_then(|frame| {
-                parse_procfs(
-                    &frame.stat,
-                    &frame.meminfo,
-                    &frame.net_dev,
-                    &frame.diskstats,
-                )
-            })
+            .and_then(|frame| parse_frame(&frame))
             .map_err(|error| format!("{error}; {}", ssh.failure_text()))?,
         None => read_local_snapshot()?,
     };
@@ -276,6 +273,7 @@ fn sample(
         now.duration_since(active.previous_at).as_secs_f64(),
         config.network_interface.as_deref(),
         config.disk_device.as_deref(),
+        config.include_zfs_arc,
     );
     active.previous = current;
     active.previous_at = now;
@@ -288,12 +286,27 @@ fn read_local_snapshot() -> Result<ProcSnapshot, String> {
     let read = |path: &str| {
         fs::read_to_string(path).map_err(|error| format!("failed to read {path}: {error}"))
     };
-    parse_procfs(
+    let mut snapshot = parse_procfs(
         &read("/proc/stat")?,
         &read("/proc/meminfo")?,
         &read("/proc/net/dev")?,
         &read("/proc/diskstats")?,
-    )
+    )?;
+    snapshot.zfs_arc_size_bytes = fs::read_to_string("/proc/spl/kstat/zfs/arcstats")
+        .ok()
+        .and_then(|arcstats| parse_zfs_arc_size(&arcstats));
+    Ok(snapshot)
+}
+
+fn parse_frame(frame: &crate::ssh::FrameData) -> Result<ProcSnapshot, String> {
+    let mut snapshot = parse_procfs(
+        &frame.stat,
+        &frame.meminfo,
+        &frame.net_dev,
+        &frame.diskstats,
+    )?;
+    snapshot.zfs_arc_size_bytes = parse_zfs_arc_size(&frame.zfs_arcstats);
+    Ok(snapshot)
 }
 
 fn report_failure(events: &Sender<CollectorEvent>, error: &str) {
@@ -319,6 +332,7 @@ mod tests {
                 identity_file: None,
                 network_interface: None,
                 disk_device: None,
+                include_zfs_arc: true,
             },
             false,
         );

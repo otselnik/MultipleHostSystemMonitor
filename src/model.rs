@@ -65,6 +65,8 @@ pub struct PersistedHost {
     pub network_interface: Option<String>,
     #[serde(default)]
     pub disk_device: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_zfs_arc: bool,
 }
 
 impl PersistedHost {
@@ -76,6 +78,7 @@ impl PersistedHost {
             identity_file: self.identity_file.clone(),
             network_interface: self.network_interface.clone(),
             disk_device: self.disk_device.clone(),
+            include_zfs_arc: self.include_zfs_arc,
         }
     }
 }
@@ -103,6 +106,7 @@ impl Default for PersistedState {
                 identity_file: None,
                 network_interface: None,
                 disk_device: None,
+                include_zfs_arc: true,
             }],
             sample_interval: 1,
             language: LanguagePreference::System,
@@ -146,6 +150,8 @@ pub struct MetricSample {
     pub cpu_cores: Vec<f64>,
     pub memory_used: f64,
     pub memory_cache: f64,
+    pub memory_zfs_arc: Option<f64>,
+    pub memory_zfs_arc_bytes: Option<u64>,
     pub network_rx: f64,
     pub network_tx: f64,
     pub disk_read: f64,
@@ -257,6 +263,8 @@ impl HostRuntime {
                         cpu_cores: values.cpu_cores,
                         memory_used: values.memory_used,
                         memory_cache: values.memory_cache,
+                        memory_zfs_arc: values.memory_zfs_arc,
+                        memory_zfs_arc_bytes: values.memory_zfs_arc_bytes,
                         network_rx: values.network_rx,
                         network_tx: values.network_tx,
                         disk_read: values.disk_read,
@@ -289,12 +297,17 @@ impl HostRuntime {
         self.collector.update_selection(
             self.definition.network_interface.clone(),
             self.definition.disk_device.clone(),
+            self.definition.include_zfs_arc,
         );
     }
 
     pub fn latest(&self) -> Option<&MetricSample> {
         self.history.back()
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -311,6 +324,7 @@ mod tests {
             identity_file: None,
             network_interface: None,
             disk_device: None,
+            include_zfs_arc: true,
         }
     }
 

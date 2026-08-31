@@ -35,6 +35,7 @@ pub struct ProcSnapshot {
     pub memory: MemoryCounters,
     pub networks: BTreeMap<String, NetworkCounters>,
     pub disks: BTreeMap<String, DiskCounters>,
+    pub zfs_arc_size_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +44,8 @@ pub struct MetricValues {
     pub cpu_cores: Vec<f64>,
     pub memory_used: f64,
     pub memory_cache: f64,
+    pub memory_zfs_arc: Option<f64>,
+    pub memory_zfs_arc_bytes: Option<u64>,
     pub network_rx: f64,
     pub network_tx: f64,
     pub disk_read: f64,
@@ -68,6 +71,16 @@ pub fn parse_procfs(
         memory: parse_meminfo(meminfo)?,
         networks: parse_net_dev(net_dev)?,
         disks: parse_diskstats(diskstats)?,
+        zfs_arc_size_bytes: None,
+    })
+}
+
+pub fn parse_zfs_arc_size(input: &str) -> Option<u64> {
+    input.lines().find_map(|line| {
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        (fields.first().copied() == Some("size"))
+            .then(|| fields.last()?.parse::<u64>().ok())
+            .flatten()
     })
 }
 
@@ -219,6 +232,7 @@ pub fn compute_metrics(
     elapsed_seconds: f64,
     interface_override: Option<&str>,
     device_override: Option<&str>,
+    include_zfs_arc: bool,
 ) -> MetricValues {
     let elapsed_seconds = elapsed_seconds.max(0.001);
     let interfaces = current.networks.keys().cloned().collect::<Vec<_>>();
@@ -261,7 +275,18 @@ pub fn compute_metrics(
         .unwrap_or_default();
 
     let total = current.memory.total_kib.max(1) as f64;
-    let cache = current.memory.cache_kib.min(current.memory.total_kib);
+    let zfs_arc_kib = current.zfs_arc_size_bytes.unwrap_or(0) / 1024;
+    let included_zfs_arc_kib = if include_zfs_arc { zfs_arc_kib } else { 0 };
+    let cache = current
+        .memory
+        .cache_kib
+        .saturating_add(included_zfs_arc_kib)
+        .min(
+            current
+                .memory
+                .total_kib
+                .saturating_sub(current.memory.free_kib),
+        );
     let used = current
         .memory
         .total_kib
@@ -278,6 +303,10 @@ pub fn compute_metrics(
             .collect(),
         memory_used: used as f64 * 100.0 / total,
         memory_cache: cache as f64 * 100.0 / total,
+        memory_zfs_arc: current
+            .zfs_arc_size_bytes
+            .map(|bytes| bytes as f64 / 1024.0 * 100.0 / total),
+        memory_zfs_arc_bytes: current.zfs_arc_size_bytes,
         network_rx,
         network_tx,
         disk_read,
@@ -410,7 +439,7 @@ mod tests {
     fn computes_counter_deltas_and_auto_selection() {
         let first = parse_procfs(STAT_1, MEM, NET_1, DISK_1).unwrap();
         let second = parse_procfs(STAT_2, MEM, NET_2, DISK_2).unwrap();
-        let values = compute_metrics(&first, &second, 2.0, None, None);
+        let values = compute_metrics(&first, &second, 2.0, None, None, true);
         assert!((values.cpu - (70.0 * 100.0 / 130.0)).abs() < 0.001);
         assert_eq!(values.network_interface, "eth0");
         assert!((values.network_rx - 1.0).abs() < 0.001);
@@ -428,7 +457,7 @@ mod tests {
     fn honors_valid_overrides_and_ignores_partitions_for_auto_disk() {
         let first = parse_procfs(STAT_1, MEM, NET_1, DISK_1).unwrap();
         let second = parse_procfs(STAT_2, MEM, NET_2, DISK_2).unwrap();
-        let values = compute_metrics(&first, &second, 1.0, Some("lo"), Some("sda1"));
+        let values = compute_metrics(&first, &second, 1.0, Some("lo"), Some("sda1"), true);
         assert_eq!(values.network_interface, "lo");
         assert_eq!(values.disk_device, "sda1");
         assert_eq!(values.devices, vec!["sda", "sda1"]);
@@ -437,5 +466,24 @@ mod tests {
     #[test]
     fn reset_counters_do_not_underflow() {
         assert_eq!(delta(1, u64::MAX), 0);
+    }
+
+    #[test]
+    fn parses_and_optionally_classifies_zfs_arc_as_cache() {
+        let first = parse_procfs(STAT_1, MEM, NET_1, DISK_1).unwrap();
+        let mut second = parse_procfs(STAT_2, MEM, NET_2, DISK_2).unwrap();
+        second.zfs_arc_size_bytes =
+            parse_zfs_arc_size("9 1 0x01 147 39984 0 0\nname type data\nsize 4 104857600\n");
+
+        let included = compute_metrics(&first, &second, 2.0, None, None, true);
+        assert_eq!(included.memory_zfs_arc_bytes, Some(104_857_600));
+        assert!((included.memory_zfs_arc.unwrap() - 10.24).abs() < 0.001);
+        assert!((included.memory_cache - 37.24).abs() < 0.001);
+        assert!((included.memory_used - 52.76).abs() < 0.001);
+
+        let excluded = compute_metrics(&first, &second, 2.0, None, None, false);
+        assert!((excluded.memory_cache - 27.0).abs() < 0.001);
+        assert!((excluded.memory_used - 63.0).abs() < 0.001);
+        assert!(parse_zfs_arc_size("").is_none());
     }
 }

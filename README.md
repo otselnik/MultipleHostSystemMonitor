@@ -18,6 +18,11 @@ and reads only:
 - `/proc/net/dev`;
 - `/proc/diskstats`.
 
+When OpenZFS is present, `/proc/spl/kstat/zfs/arcstats` is also read optionally.
+Its current ARC `size` is included in the memory cache layer by default and shown as
+a separate breakdown in memory details. A per-host checkbox can disable that
+classification. The host remains fully supported when `arcstats` is absent.
+
 No agent is installed, no `sudo` access is needed, and the collector does not write
 anything on the remote host. Counter deltas and rates are computed locally. The
 automatic network and disk choices prefer the active non-loopback interface and
@@ -65,7 +70,8 @@ Already-saved unavailable hosts stay configured and are retried every ten second
 
 - one global interval: 1, 2, 3, 5, 10, 15, 30, or 60 seconds;
 - aggregate CPU and dynamic per-core detail;
-- application/kernel memory and cache as separate stacked layers;
+- application/kernel memory and cache as separate stacked layers, with optional
+  automatic ZFS ARC accounting;
 - network RX/TX throughput;
 - disk read/write throughput, plus IOPS and utilisation in detail;
 - at most six host cards per page and ten hosts total;

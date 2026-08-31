@@ -444,6 +444,7 @@ impl MultiHostMonitorApp {
             ui.heading(catalog.text(language, metric.label_key()));
             let previous_interface = host.definition.network_interface.clone();
             let previous_device = host.definition.disk_device.clone();
+            let previous_include_zfs_arc = host.definition.include_zfs_arc;
             match metric {
                 MetricKind::Cpu => {
                     ui.label(catalog.text(language, "detail.cores"));
@@ -508,10 +509,35 @@ impl MultiHostMonitorApp {
                             });
                     });
                 }
-                MetricKind::Memory => {}
+                MetricKind::Memory => {
+                    let arc = host.latest().and_then(|sample| {
+                        Some((
+                            sample.memory_zfs_arc_bytes?,
+                            sample.memory_zfs_arc.unwrap_or_default(),
+                        ))
+                    });
+                    if let Some((arc_bytes, arc_percent)) = arc {
+                        ui.checkbox(
+                            &mut host.definition.include_zfs_arc,
+                            catalog.text(language, "detail.include_zfs_arc"),
+                        );
+                        ui.label(format!(
+                            "{}: {:.1} GiB ({:.0}%)",
+                            catalog.text(language, "metric.zfs_arc"),
+                            bytes_to_gib(arc_bytes),
+                            arc_percent
+                        ));
+                        ui.label(
+                            RichText::new(catalog.text(language, "detail.zfs_arc_note"))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                }
             }
             if previous_interface != host.definition.network_interface
                 || previous_device != host.definition.disk_device
+                || previous_include_zfs_arc != host.definition.include_zfs_arc
             {
                 host.update_selection();
             }
@@ -844,6 +870,7 @@ impl MultiHostMonitorApp {
             identity_file: optional(&self.add_host.identity_file),
             network_interface: None,
             disk_device: None,
+            include_zfs_arc: true,
         }
     }
 
@@ -1466,12 +1493,24 @@ fn plot_metric(
                 ui.label(format!("{:.0}%", latest.cpu));
             }
             MetricKind::Memory => {
-                ui.label(format!(
-                    "{:.0}% + {:.0}% {}",
-                    latest.memory_used,
-                    latest.memory_cache,
-                    catalog.text(language, "metric.cache")
-                ));
+                if host.definition.include_zfs_arc
+                    && let Some(arc_bytes) = latest.memory_zfs_arc_bytes
+                {
+                    ui.label(format!(
+                        "{:.0}% + {:.0}% {} · ARC {:.1} GiB",
+                        latest.memory_used,
+                        latest.memory_cache,
+                        catalog.text(language, "metric.cache"),
+                        bytes_to_gib(arc_bytes)
+                    ));
+                } else {
+                    ui.label(format!(
+                        "{:.0}% + {:.0}% {}",
+                        latest.memory_used,
+                        latest.memory_cache,
+                        catalog.text(language, "metric.cache")
+                    ));
+                }
             }
             MetricKind::Network => {
                 ui.label(format!(
@@ -1628,4 +1667,8 @@ fn shared_metric_maximum(hosts: &[HostRuntime], metric: MetricKind) -> f64 {
             .map(|host| metric_maximum(host, metric))
             .fold(1.0, f64::max),
     }
+}
+
+fn bytes_to_gib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }

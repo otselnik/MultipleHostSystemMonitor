@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::secret;
 
-const REMOTE_COLLECTOR_COMMAND: &str = "exec /bin/sh -c 'while IFS= read -r token; do printf \"__MHPM_BEGIN__\\n__MHPM_STAT__\\n\"; cat /proc/stat || exit 90; printf \"__MHPM_MEMINFO__\\n\"; cat /proc/meminfo || exit 91; printf \"__MHPM_NETDEV__\\n\"; cat /proc/net/dev || exit 92; printf \"__MHPM_DISKSTATS__\\n\"; cat /proc/diskstats || exit 93; printf \"__MHPM_END__\\n\"; done'";
+const REMOTE_COLLECTOR_COMMAND: &str = "exec /bin/sh -c 'while IFS= read -r token; do printf \"__MHPM_BEGIN__\\n__MHPM_STAT__\\n\"; cat /proc/stat || exit 90; printf \"__MHPM_MEMINFO__\\n\"; cat /proc/meminfo || exit 91; printf \"__MHPM_NETDEV__\\n\"; cat /proc/net/dev || exit 92; printf \"__MHPM_DISKSTATS__\\n\"; cat /proc/diskstats || exit 93; printf \"__MHPM_ZFS_ARCSTATS__\\n\"; if [ -r /proc/spl/kstat/zfs/arcstats ]; then cat /proc/spl/kstat/zfs/arcstats; fi; printf \"__MHPM_END__\\n\"; done'";
 
 static SOCKET_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -70,6 +70,7 @@ pub struct FrameData {
     pub meminfo: String,
     pub net_dev: String,
     pub diskstats: String,
+    pub zfs_arcstats: String,
 }
 
 pub struct SshSession {
@@ -483,6 +484,7 @@ fn read_frames(output: impl Read, sender: Sender<Result<FrameData, String>>) {
         Meminfo,
         NetDev,
         Diskstats,
+        ZfsArcstats,
     }
     let mut section = Section::None;
     let mut frame = FrameData::default();
@@ -502,6 +504,7 @@ fn read_frames(output: impl Read, sender: Sender<Result<FrameData, String>>) {
             "__MHPM_MEMINFO__" if inside => section = Section::Meminfo,
             "__MHPM_NETDEV__" if inside => section = Section::NetDev,
             "__MHPM_DISKSTATS__" if inside => section = Section::Diskstats,
+            "__MHPM_ZFS_ARCSTATS__" if inside => section = Section::ZfsArcstats,
             "__MHPM_END__" if inside => {
                 inside = false;
                 section = Section::None;
@@ -515,6 +518,7 @@ fn read_frames(output: impl Read, sender: Sender<Result<FrameData, String>>) {
                     Section::Meminfo => &mut frame.meminfo,
                     Section::NetDev => &mut frame.net_dev,
                     Section::Diskstats => &mut frame.diskstats,
+                    Section::ZfsArcstats => &mut frame.zfs_arcstats,
                     Section::None => continue,
                 };
                 destination.push_str(&line);
@@ -531,6 +535,7 @@ fn read_frames(output: impl Read, sender: Sender<Result<FrameData, String>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn classifies_standard_openssh_prompts() {
@@ -592,6 +597,16 @@ mod tests {
         assert!(output.contains("__MHPM_MEMINFO__\n"));
         assert!(output.contains("__MHPM_NETDEV__\n"));
         assert!(output.contains("__MHPM_DISKSTATS__\n"));
+        assert!(output.contains("__MHPM_ZFS_ARCSTATS__\n"));
         assert!(output.ends_with("__MHPM_END__\n"));
+    }
+
+    #[test]
+    fn frame_reader_captures_optional_zfs_arcstats() {
+        let output = b"__MHPM_BEGIN__\n__MHPM_STAT__\ncpu 1 0 0 1\n__MHPM_MEMINFO__\nMemTotal: 1 kB\n__MHPM_NETDEV__\nlo: 0\n__MHPM_DISKSTATS__\n8 0 sda\n__MHPM_ZFS_ARCSTATS__\nname type data\nsize 4 1234\n__MHPM_END__\n";
+        let (sender, receiver) = mpsc::channel();
+        read_frames(Cursor::new(output), sender);
+        let frame = receiver.recv().unwrap().unwrap();
+        assert!(frame.zfs_arcstats.contains("size 4 1234"));
     }
 }
