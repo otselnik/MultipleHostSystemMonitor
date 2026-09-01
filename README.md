@@ -91,3 +91,26 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 Translations live in `assets/i18n`; English is the fallback language.
+
+## Install
+
+Build the release binary, then install it together with the application launcher
+and icon under `/usr/local`:
+
+```shell
+make
+sudo make install
+```
+
+The application can then be started as `multihost-monitor` or selected as
+**MultiHost Monitor** in the desktop application launcher. To install only for
+the current user instead, no root access is required:
+
+```shell
+make install PREFIX="$HOME/.local"
+```
+
+Use `sudo make uninstall` for the default system installation, or
+`make uninstall PREFIX="$HOME/.local"` for the user installation. Packaging and
+staging are also supported through `PREFIX` and `DESTDIR`, for example
+`make install PREFIX=/usr DESTDIR=/tmp/package-root`.

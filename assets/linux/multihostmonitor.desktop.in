@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=MultiHost Monitor
+Name[ru]=Монитор нескольких хостов
+GenericName=System Monitor
+GenericName[ru]=Системный монитор
+Comment=Monitor CPU, memory, network, and disk activity on multiple Linux hosts
+Comment[ru]=Мониторинг процессора, памяти, сети и дисков на нескольких Linux-хостах
+Exec=@BINDIR@/multihost-monitor
+TryExec=@BINDIR@/multihost-monitor
+Icon=multihostmonitor
+Terminal=false
+StartupNotify=true
+StartupWMClass=multihostmonitor
+Categories=System;Monitor;
+Keywords=monitor;performance;cpu;memory;network;disk;ssh;
+Keywords[ru]=мониторинг;производительность;процессор;память;сеть;диск;ssh;
