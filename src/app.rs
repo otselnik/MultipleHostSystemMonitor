@@ -1580,12 +1580,7 @@ fn plot_metric(
         });
     });
 
-    let time_window = graph_time_window(
-        ui.available_width(),
-        sample_interval,
-        host.history[0].timestamp,
-        latest.timestamp,
-    );
+    let time_window = graph_time_window(ui.available_width(), sample_interval, latest.timestamp);
     // Keep the preceding sample so lines cross the left edge smoothly while scrolling.
     let first_point = host
         .history
@@ -1593,7 +1588,6 @@ fn plot_metric(
         .saturating_sub(1);
     let y_max = shared_max.unwrap_or_else(|| metric_maximum(host, metric));
     let plot = Plot::new((scope, host.definition.id, metric))
-        .invert_x(true)
         .height((height - 24.0).max(70.0))
         .show_axes([false, false])
         .show_grid([false, false])
@@ -1682,16 +1676,10 @@ fn plot_metric(
     response.response.interact(Sense::click()).clicked()
 }
 
-fn graph_time_window(
-    width: f32,
-    sample_interval: u64,
-    oldest: f64,
-    latest: f64,
-) -> RangeInclusive<f64> {
+fn graph_time_window(width: f32, sample_interval: u64, latest: f64) -> RangeInclusive<f64> {
     let capacity = ((width / 2.0) as usize).clamp(30, MAX_HISTORY_POINTS);
     let duration = (capacity - 1) as f64 * sample_interval as f64;
-    let start = oldest.max(latest - duration);
-    start..=start + duration
+    latest - duration..=latest
 }
 
 fn history_points(
@@ -1745,10 +1733,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn graph_fills_then_scrolls_at_the_same_time_scale() {
-        let window = |latest| graph_time_window(202.0, 3, 10.0, latest);
-        assert_eq!(window(10.0), 10.0..=310.0);
-        assert_eq!(window(20.0), 10.0..=310.0);
+    fn newest_sample_stays_at_the_right_edge_as_history_scrolls_left() {
+        let window = |latest| graph_time_window(202.0, 3, latest);
+        assert_eq!(window(10.0), -290.0..=10.0);
+        assert_eq!(window(20.0), -280.0..=20.0);
         assert_eq!(window(310.0), 10.0..=310.0);
         assert_eq!(window(317.5), 17.5..=317.5);
     }
