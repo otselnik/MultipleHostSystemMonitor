@@ -1593,6 +1593,7 @@ fn plot_metric(
         .saturating_sub(1);
     let y_max = shared_max.unwrap_or_else(|| metric_maximum(host, metric));
     let plot = Plot::new((scope, host.definition.id, metric))
+        .invert_x(true)
         .height((height - 24.0).max(70.0))
         .show_axes([false, false])
         .show_grid([false, false])
