@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    ops::RangeInclusive,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, Vec2};
 use egui_plot::{Line, Plot, PlotPoints};
@@ -7,8 +10,9 @@ use crate::{
     collector::{CollectorEvent, CollectorHandle},
     i18n::{TranslationCatalog, system_language},
     model::{
-        ConnectionStatus, HOSTS_PER_PAGE, HostRuntime, LanguagePreference, MAX_HOSTS, MetricKind,
-        PERSISTED_STATE_VERSION, PersistedHost, PersistedState, SAMPLE_INTERVALS, ThemePreference,
+        ConnectionStatus, HOSTS_PER_PAGE, HostRuntime, LanguagePreference, MAX_HISTORY_POINTS,
+        MAX_HOSTS, MetricKind, PERSISTED_STATE_VERSION, PersistedHost, PersistedState,
+        SAMPLE_INTERVALS, ThemePreference,
     },
     ssh::{AuthPrompt, AuthReply, PromptKind},
     ssh_config,
@@ -320,7 +324,15 @@ impl MultiHostMonitorApp {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    render_host_layout(ui, &self.hosts, &page_ids, catalog, language, &mut actions);
+                    render_host_layout(
+                        ui,
+                        &self.hosts,
+                        &page_ids,
+                        self.sample_interval,
+                        catalog,
+                        language,
+                        &mut actions,
+                    );
                 });
         });
 
@@ -386,6 +398,7 @@ impl MultiHostMonitorApp {
                                                 ui,
                                                 host,
                                                 self.overview_metric,
+                                                self.sample_interval,
                                                 row_height - 62.0,
                                                 catalog,
                                                 language,
@@ -545,7 +558,16 @@ impl MultiHostMonitorApp {
 
             let height = (ui.available_height() - 20.0).max(320.0);
             plot_metric(
-                ui, host, metric, height, catalog, language, None, true, "detail",
+                ui,
+                host,
+                metric,
+                self.sample_interval,
+                height,
+                catalog,
+                language,
+                None,
+                true,
+                "detail",
             );
         });
     }
@@ -1221,6 +1243,7 @@ fn render_host_layout(
     ui: &mut egui::Ui,
     hosts: &[HostRuntime],
     ids: &[u64],
+    sample_interval: u64,
     catalog: &TranslationCatalog,
     language: &str,
     actions: &mut CardActions,
@@ -1232,6 +1255,7 @@ fn render_host_layout(
             ui,
             hosts,
             ids,
+            sample_interval,
             1,
             available_height.max(560.0),
             catalog,
@@ -1242,6 +1266,7 @@ fn render_host_layout(
             ui,
             hosts,
             ids,
+            sample_interval,
             2,
             available_height.max(560.0),
             catalog,
@@ -1253,6 +1278,7 @@ fn render_host_layout(
                 ui,
                 hosts,
                 &ids[..2],
+                sample_interval,
                 2,
                 two_row_height,
                 catalog,
@@ -1264,6 +1290,7 @@ fn render_host_layout(
                 ui,
                 hosts,
                 &ids[2..],
+                sample_interval,
                 1,
                 two_row_height,
                 catalog,
@@ -1276,6 +1303,7 @@ fn render_host_layout(
                 ui,
                 hosts,
                 &ids[..2],
+                sample_interval,
                 2,
                 two_row_height,
                 catalog,
@@ -1287,6 +1315,7 @@ fn render_host_layout(
                 ui,
                 hosts,
                 &ids[2..],
+                sample_interval,
                 2,
                 two_row_height,
                 catalog,
@@ -1299,6 +1328,7 @@ fn render_host_layout(
                 ui,
                 hosts,
                 &ids[..3],
+                sample_interval,
                 3,
                 two_row_height,
                 catalog,
@@ -1310,6 +1340,7 @@ fn render_host_layout(
                 ui,
                 hosts,
                 &ids[3..],
+                sample_interval,
                 3,
                 two_row_height,
                 catalog,
@@ -1326,6 +1357,7 @@ fn render_host_row(
     ui: &mut egui::Ui,
     hosts: &[HostRuntime],
     ids: &[u64],
+    sample_interval: u64,
     columns_count: usize,
     height: f32,
     catalog: &TranslationCatalog,
@@ -1348,7 +1380,15 @@ fn render_host_row(
             };
 
             let (_, payload) = column.dnd_drop_zone::<u64, _>(egui::Frame::NONE, |ui| {
-                render_host_card(ui, host, height, catalog, language, actions);
+                render_host_card(
+                    ui,
+                    host,
+                    sample_interval,
+                    height,
+                    catalog,
+                    language,
+                    actions,
+                );
             });
             if let Some(source_id) = payload
                 && *source_id != host.definition.id
@@ -1362,6 +1402,7 @@ fn render_host_row(
 fn render_host_card(
     ui: &mut egui::Ui,
     host: &HostRuntime,
+    sample_interval: u64,
     height: f32,
     catalog: &TranslationCatalog,
     language: &str,
@@ -1391,6 +1432,7 @@ fn render_host_card(
                             column,
                             host,
                             metric,
+                            sample_interval,
                             plot_height,
                             catalog,
                             language,
@@ -1475,6 +1517,7 @@ fn plot_metric(
     ui: &mut egui::Ui,
     host: &HostRuntime,
     metric: MetricKind,
+    sample_interval: u64,
     height: f32,
     catalog: &TranslationCatalog,
     language: &str,
@@ -1537,7 +1580,17 @@ fn plot_metric(
         });
     });
 
-    let point_limit = ((ui.available_width() / 2.0) as usize).clamp(30, host.history.len().max(30));
+    let time_window = graph_time_window(
+        ui.available_width(),
+        sample_interval,
+        host.history[0].timestamp,
+        latest.timestamp,
+    );
+    // Keep the preceding sample so lines cross the left edge smoothly while scrolling.
+    let first_point = host
+        .history
+        .partition_point(|sample| sample.timestamp < *time_window.start())
+        .saturating_sub(1);
     let y_max = shared_max.unwrap_or_else(|| metric_maximum(host, metric));
     let plot = Plot::new((scope, host.definition.id, metric))
         .height((height - 24.0).max(70.0))
@@ -1550,90 +1603,103 @@ fn plot_metric(
         .include_y(0.0)
         .include_y(y_max);
 
-    let response = plot.show(ui, |plot_ui| match metric {
-        MetricKind::Cpu if detailed => {
-            const CORE_COLORS: [Color32; 8] = [
-                Color32::from_rgb(91, 192, 235),
-                Color32::from_rgb(253, 180, 98),
-                Color32::from_rgb(179, 222, 105),
-                Color32::from_rgb(188, 128, 189),
-                Color32::from_rgb(255, 237, 111),
-                Color32::from_rgb(141, 211, 199),
-                Color32::from_rgb(252, 205, 229),
-                Color32::from_rgb(190, 186, 218),
-            ];
-            for core in 0..latest.cpu_cores.len() {
-                let points = history_points(host, point_limit, |sample| {
-                    sample.cpu_cores.get(core).copied().unwrap_or_default()
-                });
+    let response = plot.show(ui, |plot_ui| {
+        plot_ui.set_plot_bounds_x(time_window);
+        match metric {
+            MetricKind::Cpu if detailed => {
+                const CORE_COLORS: [Color32; 8] = [
+                    Color32::from_rgb(91, 192, 235),
+                    Color32::from_rgb(253, 180, 98),
+                    Color32::from_rgb(179, 222, 105),
+                    Color32::from_rgb(188, 128, 189),
+                    Color32::from_rgb(255, 237, 111),
+                    Color32::from_rgb(141, 211, 199),
+                    Color32::from_rgb(252, 205, 229),
+                    Color32::from_rgb(190, 186, 218),
+                ];
+                for core in 0..latest.cpu_cores.len() {
+                    let points = history_points(host, first_point, |sample| {
+                        sample.cpu_cores.get(core).copied().unwrap_or_default()
+                    });
+                    plot_ui.line(
+                        Line::new(format!("CPU {core}"), points)
+                            .color(CORE_COLORS[core % CORE_COLORS.len()]),
+                    );
+                }
+            }
+            MetricKind::Cpu => {
+                let points = history_points(host, first_point, |sample| sample.cpu);
                 plot_ui.line(
-                    Line::new(format!("CPU {core}"), points)
-                        .color(CORE_COLORS[core % CORE_COLORS.len()]),
+                    Line::new("CPU", points)
+                        .color(Color32::from_rgb(91, 192, 235))
+                        .fill(0.0),
                 );
             }
-        }
-        MetricKind::Cpu => {
-            let points = history_points(host, point_limit, |sample| sample.cpu);
-            plot_ui.line(
-                Line::new("CPU", points)
-                    .color(Color32::from_rgb(91, 192, 235))
-                    .fill(0.0),
-            );
-        }
-        MetricKind::Memory => {
-            let total = history_points(host, point_limit, |sample| {
-                sample.memory_used + sample.memory_cache
-            });
-            let used = history_points(host, point_limit, |sample| sample.memory_used);
-            plot_ui.line(
-                Line::new(catalog.text(language, "metric.cache"), total)
-                    .color(Color32::from_rgb(91, 192, 235))
-                    .fill(0.0),
-            );
-            plot_ui.line(
-                Line::new(catalog.text(language, "metric.used"), used)
-                    .color(Color32::from_rgb(253, 180, 98))
-                    .fill(0.0),
-            );
-        }
-        MetricKind::Network => {
-            let rx = history_points(host, point_limit, |sample| sample.network_rx);
-            let tx = history_points(host, point_limit, |sample| sample.network_tx);
-            plot_ui.line(
-                Line::new(catalog.text(language, "metric.rx"), rx)
-                    .color(Color32::from_rgb(88, 214, 141)),
-            );
-            plot_ui.line(
-                Line::new(catalog.text(language, "metric.tx"), tx)
-                    .color(Color32::from_rgb(91, 192, 235)),
-            );
-        }
-        MetricKind::Disk => {
-            let read = history_points(host, point_limit, |sample| sample.disk_read);
-            let write = history_points(host, point_limit, |sample| sample.disk_write);
-            plot_ui.line(
-                Line::new(catalog.text(language, "metric.read"), read)
-                    .color(Color32::from_rgb(253, 180, 98)),
-            );
-            plot_ui.line(
-                Line::new(catalog.text(language, "metric.write"), write)
-                    .color(Color32::from_rgb(188, 128, 189)),
-            );
+            MetricKind::Memory => {
+                let total = history_points(host, first_point, |sample| {
+                    sample.memory_used + sample.memory_cache
+                });
+                let used = history_points(host, first_point, |sample| sample.memory_used);
+                plot_ui.line(
+                    Line::new(catalog.text(language, "metric.cache"), total)
+                        .color(Color32::from_rgb(91, 192, 235))
+                        .fill(0.0),
+                );
+                plot_ui.line(
+                    Line::new(catalog.text(language, "metric.used"), used)
+                        .color(Color32::from_rgb(253, 180, 98))
+                        .fill(0.0),
+                );
+            }
+            MetricKind::Network => {
+                let rx = history_points(host, first_point, |sample| sample.network_rx);
+                let tx = history_points(host, first_point, |sample| sample.network_tx);
+                plot_ui.line(
+                    Line::new(catalog.text(language, "metric.rx"), rx)
+                        .color(Color32::from_rgb(88, 214, 141)),
+                );
+                plot_ui.line(
+                    Line::new(catalog.text(language, "metric.tx"), tx)
+                        .color(Color32::from_rgb(91, 192, 235)),
+                );
+            }
+            MetricKind::Disk => {
+                let read = history_points(host, first_point, |sample| sample.disk_read);
+                let write = history_points(host, first_point, |sample| sample.disk_write);
+                plot_ui.line(
+                    Line::new(catalog.text(language, "metric.read"), read)
+                        .color(Color32::from_rgb(253, 180, 98)),
+                );
+                plot_ui.line(
+                    Line::new(catalog.text(language, "metric.write"), write)
+                        .color(Color32::from_rgb(188, 128, 189)),
+                );
+            }
         }
     });
 
     response.response.interact(Sense::click()).clicked()
 }
 
+fn graph_time_window(
+    width: f32,
+    sample_interval: u64,
+    oldest: f64,
+    latest: f64,
+) -> RangeInclusive<f64> {
+    let capacity = ((width / 2.0) as usize).clamp(30, MAX_HISTORY_POINTS);
+    let duration = (capacity - 1) as f64 * sample_interval as f64;
+    let start = oldest.max(latest - duration);
+    start..=start + duration
+}
+
 fn history_points(
     host: &HostRuntime,
-    point_limit: usize,
+    first_point: usize,
     value: impl Fn(&crate::model::MetricSample) -> f64,
 ) -> PlotPoints<'static> {
-    let skip = host.history.len().saturating_sub(point_limit);
     host.history
-        .iter()
-        .skip(skip)
+        .range(first_point..)
         .map(|sample| [sample.timestamp, value(sample)])
         .collect::<Vec<_>>()
         .into()
@@ -1671,4 +1737,18 @@ fn shared_metric_maximum(hosts: &[HostRuntime], metric: MetricKind) -> f64 {
 
 fn bytes_to_gib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_fills_then_scrolls_at_the_same_time_scale() {
+        let window = |latest| graph_time_window(202.0, 3, 10.0, latest);
+        assert_eq!(window(10.0), 10.0..=310.0);
+        assert_eq!(window(20.0), 10.0..=310.0);
+        assert_eq!(window(310.0), 10.0..=310.0);
+        assert_eq!(window(317.5), 17.5..=317.5);
+    }
 }
